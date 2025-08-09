@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Razzo + Scritta magnetica — Esplosione prolungata + polvere attratta</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,sans-serif;overflow:hidden}
+  #ui{position:absolute;top:10px;left:10px;z-index:10;background:rgba(0,0,0,0.6);padding:10px 12px;border-radius:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;pointer-events:auto}
+  #word{width:220px;border-radius:8px;border:1px solid #333;background:#111;color:#fff;padding:6px 8px}
+  button{border-radius:10px;border:1px solid #333;background:#0b1220;color:#e5eefc;padding:7px 12px;font-weight:600;cursor:pointer}
+  button:hover{background:#15203a}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="ui" role="toolbar" aria-label="Comandi fuochi e parola">
+  <label for="word">Parola:</label>
+  <input id="word" type="text" value="Barbie" aria-label="Parola da disegnare nel cielo" />
+  <button id="setWord" type="button">Imposta</button>
+  <button id="clear" type="button">Pulisci</button>
+  <button id="launch" type="button">Lancia Razzi</button>
+</div>
+<script>
+(() => {
+  'use strict';
+  // ========= DEFAULT FISSI =========
+  const DEFAULT_POWER = 8;      // potenza esplosione
+  const MAGNETISM = 2.2;        // forza base del campo attrattivo
+  const INSIDE_MULT = 2.0;      // tenacia interna alla sagoma
+  const BLUR_RADIUS = 3;        // raggio campo (sfocatura)
+
+  // Altri parametri fisici
+  const ROCKET_SPEED = 0.55;    // razzo lento
+  const PARTICLES_PER_BURST = 520; // qta per shell
+  const GRAVITY = 0;            // zero come richiesto
+  const PARTICLE_SIZE = 1;      // 1 fisso
+  const MAX_PARTICLES = 7200;   // safety cap
+  const DRAG = 0.995;           // espansione lenta e persistente
+  // Vita più lunga per prolungare l'esplosione
+  const DECAY_MIN = 0.008, DECAY_MAX = 0.015;
+
+  // Stato del campo-parola
+  let currentWord = 'Barbie';
+  let fieldW=0, fieldH=0, fieldOX=0, fieldOY=0; // dimensioni e offset rendering
+  let fieldA = null; // Float32 alpha [0..1]
+
+  // Canvas & contesto
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+
+  // Utils
+  const rand = (min, max) => Math.random()*(max-min)+min;     // reale
+  const irand = (min,max) => Math.floor(Math.random()*(max-min+1))+min; // intero
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+  // UI refs
+  const launchBtn = document.getElementById('launch');
+  const wordInput = document.getElementById('word');
+  const setWordBtn = document.getElementById('setWord');
+  const clearBtn = document.getElementById('clear');
+
+  // Tavolozza — dominante oro + viola/rosa
+  function pickColor(){
+    const r = Math.random();
+    if(r < 0.58){ return `hsl(${rand(45,55)},100%,60%)`; }   // oro dominante
+    if(r < 0.78){ return `hsl(${rand(300,330)},100%,65%)`; } // magenta/viola
+    if(r < 0.90){ return `hsl(${rand(0,20)},100%,60%)`; }    // rosso caldo
+    return `hsl(${rand(200,230)},100%,68%)`;                  // azzurro contorno
+  }
+
+  // Costruzione del campo continuo dalla parola
+  function buildWordField(text){
+    currentWord = (text && text.trim()) ? text.trim() : '★';
+    const oc = document.createElement('canvas');
+    const octx = oc.getContext('2d');
+
+    const maxW = Math.min(window.innerWidth*0.86, 1300);
+    const size = Math.max(72, Math.min(280, Math.floor(maxW / Math.max(1,(currentWord.length*0.62)))));
+    const font = `900 ${size}px system-ui, -apple-system, Segoe UI, Roboto, sans-serif`;
+
+    octx.font = font; octx.textBaseline='top';
+    const textW = Math.ceil(octx.measureText(currentWord).width);
+    oc.width = textW + 32; oc.height = Math.ceil(size*1.10) + 32;
+    octx.clearRect(0,0,oc.width,oc.height);
+    octx.font = font; octx.textBaseline='top';
+    octx.fillStyle = '#fff'; octx.fillText(currentWord,16,16);
+    octx.lineWidth = Math.max(1, Math.floor(size/90));
+    octx.strokeStyle = '#fff'; octx.strokeText(currentWord,16,16);
+
+    const img = octx.getImageData(0,0,oc.width,oc.height);
+    fieldW = oc.width; fieldH = oc.height;
+    fieldOX = Math.round((window.innerWidth - fieldW)/2);
+    fieldOY = Math.round(window.innerHeight*0.22);
+
+    const src = new Float32Array(fieldW*fieldH);
+    for(let i=0, j=3; i<src.length; i++, j+=4) src[i] = img.data[j]/255;
+    fieldA = blurFloatAlpha(src, fieldW, fieldH, BLUR_RADIUS, 3);
+  }
+
+  // Blur separabile su Float32
+  function blurFloatAlpha(src,w,h,r,passes){
+    r = Math.max(0, r|0); passes = Math.max(1, passes|0);
+    let a = src, b = new Float32Array(src.length);
+    const alpha = 1/(2*r+1 || 1);
+    for(let p=0;p<passes;p++){
+      // orizzontale
+      for(let y=0;y<h;y++){
+        let acc=0; let idx=y*w;
+        for(let k=-r;k<=r;k++){ acc += a[idx + clamp(k,0,w-1)]; }
+        for(let x=0;x<w;x++){
+          b[idx+x] = acc*alpha;
+          const xOut = x-r, xIn = x+r+1;
+          acc += a[idx + clamp(xIn,0,w-1)] - a[idx + clamp(xOut,0,w-1)];
+        }
+      }
+      // verticale
+      for(let x=0;x<w;x++){
+        let acc=0; let idx=x;
+        for(let k=-r;k<=r;k++){ acc += b[clamp(k,0,h-1)*w + x]; }
+        for(let y=0;y<h;y++){
+          a[y*w+x] = acc*alpha;
+          const yOut = y-r, yIn = y+r+1;
+          acc += b[clamp(yIn,0,h-1)*w + x] - b[clamp(yOut,0,h-1)*w + x];
+        }
+      }
+    }
+    return a;
+  }
+
+  // Campionamento & forza del campo
+  function sampleField(x,y){
+    const lx = (x - fieldOX), ly = (y - fieldOY);
+    if(lx<0||ly<0||lx>=fieldW||ly>=fieldH) return 0;
+    const x0=Math.floor(lx), y0=Math.floor(ly);
+    const x1=Math.min(fieldW-1,x0+1), y1=Math.min(fieldH-1,y0+1);
+    const fx=lx-x0, fy=ly-y0;
+    const i00=y0*fieldW+x0, i10=y0*fieldW+x1, i01=y1*fieldW+x0, i11=y1*fieldW+x1;
+    const a0 = fieldA[i00]*(1-fx)+fieldA[i10]*fx;
+    const a1 = fieldA[i01]*(1-fx)+fieldA[i11]*fx;
+    return a0*(1-fy)+a1*fy;
+  }
+  function fieldForce(x,y){
+    const e = 1;
+    const aL = sampleField(x-e,y), aR = sampleField(x+e,y);
+    const aT = sampleField(x,y-e), aB = sampleField(x,y+e);
+    let gx = (aR - aL), gy = (aB - aT);
+    const mag = Math.hypot(gx,gy) + 1e-6; gx/=mag; gy/=mag;
+    const inside = sampleField(x,y) > 0.5;
+    const k = inside ? MAGNETISM*INSIDE_MULT : MAGNETISM;
+    return {ax: gx*k, ay: gy*k};
+  }
+
+  // Fit canvas
+  function fit(){
+    const dpr=Math.min(window.devicePixelRatio||1,2);
+    canvas.width=Math.floor(window.innerWidth*dpr);
+    canvas.height=Math.floor(window.innerHeight*dpr);
+    canvas.style.width=window.innerWidth+'px';
+    canvas.style.height=window.innerHeight+'px';
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    buildWordField(currentWord);
+  }
+  fit();
+  window.addEventListener('resize',fit);
+
+  // Collezioni
+  const rockets=[], sparks=[], trails=[];
+
+  // Scie (per booster del razzo)
+  class Trail{
+    constructor(x,y){ this.x=x; this.y=y; this.life=1; this.fade=rand(.02,.05); }
+    step(){ this.life-=this.fade; return this.life<=0; }
+    draw(){ ctx.globalAlpha=this.life*0.5; ctx.globalCompositeOperation='lighter'; ctx.fillStyle='hsl(210,90%,70%)'; ctx.beginPath(); ctx.arc(this.x,this.y,1.3,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1; ctx.globalCompositeOperation='source-over'; }
+  }
+
+  // Particella base con scia (corpo principale della shell) — NON si magnetizza
+  class Particle{
+    constructor(x,y,vx,vy,glowScale=1){
+      this.x=x; this.y=y; this.vx=vx; this.vy=vy; this.size=PARTICLE_SIZE;
+      this.px=x; this.py=y; // per scia
+      this.life=1; this.decay=rand(DECAY_MIN,DECAY_MAX);
+      this.col = pickColor();
+      this.glow = glowScale;
+      this.age=0; this.split=false; // quando diventa polvere
+      this.magnetizeAt = irand(18,34); // ~0.3–0.55s prima di generare polvere
+    }
+    physics(){
+      // **Niente campo magnetico** sul corpo principale
+      this.vx = (this.vx) * DRAG;
+      this.vy = (this.vy + GRAVITY) * DRAG;
+      this.px=this.x; this.py=this.y;
+      this.x += this.vx; this.y += this.vy;
+    }
+    maybeSplitToDust(){
+      this.age++;
+      if(!this.split && this.age >= this.magnetizeAt && sparks.length < MAX_PARTICLES-8){
+        this.split = true; // genera polvere luminosa attratta dalle lettere
+        const pieces = irand(2,3);
+        for(let i=0;i<pieces;i++){
+          const ang = Math.atan2(this.vy,this.vx) + rand(-0.9,0.9);
+          const spd = rand(0.6,1.4);
+          const d = new DustParticle(this.x,this.y,Math.cos(ang)*spd,Math.sin(ang)*spd,0.9);
+          d.col = this.col; // eredità cromatica
+          sparks.push(d);
+        }
+      }
+    }
+    step(){ this.physics(); this.maybeSplitToDust(); this.life -= this.decay; return this.life<=0; }
+    draw(){
+      const a = Math.max(0, Math.min(1, this.life));
+      // scia del corpo principale (additiva)
+      ctx.globalCompositeOperation='lighter';
+      ctx.globalAlpha = a*0.85*this.glow;
+      ctx.strokeStyle = this.col;
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(this.px,this.py); ctx.lineTo(this.x,this.y); ctx.stroke();
+      // cap
+      ctx.globalAlpha = a*0.9*this.glow; ctx.fillStyle=this.col; ctx.beginPath(); ctx.arc(this.x,this.y,this.size,0,Math.PI*2); ctx.fill();
+      ctx.globalAlpha = 1; ctx.globalCompositeOperation='source-over';
+    }
+  }
+
+  // Polvere magnetizzabile: SOLO questa viene attratta dalla scritta
+  class DustParticle extends Particle{
+    constructor(x,y,vx,vy,glowScale=0.8){ super(x,y,vx,vy,glowScale); this.size=0.9; this.decay=rand(0.010,0.020); }
+    physics(){
+      const f = fieldForce(this.x,this.y); // sente il campo
+      this.vx = (this.vx + f.ax) * DRAG;
+      this.vy = (this.vy + f.ay + GRAVITY) * DRAG;
+      this.px=this.x; this.py=this.y;
+      this.x += this.vx; this.y += this.vy;
+    }
+    draw(){
+      const a = Math.max(0, Math.min(1, this.life));
+      ctx.globalCompositeOperation='lighter';
+      ctx.globalAlpha = a*0.85*this.glow;
+      ctx.fillStyle=this.col;
+      ctx.beginPath(); ctx.arc(this.x,this.y,this.size,0,Math.PI*2); ctx.fill();
+      ctx.globalAlpha=1; ctx.globalCompositeOperation='source-over';
+    }
+  }
+
+  // Razzo
+  class Rocket{
+    constructor(x,vy){ this.x=x; this.y=window.innerHeight; this.vy=-vy; this.targetY=rand(window.innerHeight*.22,window.innerHeight*.52); this.dead=false; }
+    step(){ if(this.dead) return true; this.y+=this.vy; trails.push(new Trail(this.x,this.y+8)); if(this.y<=this.targetY){ this.explode(); this.dead=true; } return this.dead; }
+    draw(){ ctx.fillStyle='#fff'; ctx.fillRect(this.x-2,this.y-10,4,14); }
+    explode(){ patterns.realisticShell(this.x,this.y,PARTICLES_PER_BURST,DEFAULT_POWER); }
+  }
+
+  // STILI PIROTECNICI realistici (peony/chrysanthemum/willow) + core
+  const patterns = {
+    realisticShell(x,y,n,p){
+      const budget = Math.min(n, Math.max(0, MAX_PARTICLES - sparks.length));
+      if(budget<=0) return;
+      const twoTone = Math.random()<0.8;
+      const spdBaseMin = p * 0.18, spdBaseMax = p * 0.42; // shell più lenta
+      const style = (Math.random()<0.6? 'chrys' : (Math.random()<0.7? 'peony' : 'willow'));
+
+      for(let i=0;i<budget;i++){
+        const baseAng = (i/budget) * Math.PI*2; // uniforme
+        const ang = baseAng + rand(-0.02, 0.02);
+        let spd = rand(spdBaseMin, spdBaseMax);
+        if(style==='willow'){ spd*=1.05; }
+        const part = new Particle(x,y,Math.cos(ang)*spd,Math.sin(ang)*spd,1);
+        if(style==='chrys'){ part.decay = rand(0.011,0.018); }
+        if(style==='peony'){ part.decay = rand(0.013,0.020); }
+        if(style==='willow'){ part.decay = rand(0.008,0.013); }
+        if(twoTone && i%2===0){ part.col = `hsl(${rand(300,330)},100%,65%)`; }
+        sparks.push(part);
+      }
+
+      // Core interno dorato (non magnetizzato)
+      const core = Math.min(120, Math.max(40, Math.floor(budget*0.18)));
+      for(let i=0;i<core;i++){
+        const ang = rand(0, Math.PI*2);
+        const spd = rand(p*0.06,p*0.16);
+        const q = new Particle(x,y,Math.cos(ang)*spd,Math.sin(ang)*spd,1.2);
+        q.col = `hsl(${rand(45,55)},100%,62%)`;
+        q.decay = rand(0.010,0.016);
+        sparks.push(q);
+      }
+    }
+  };
+
+  function launch(x){
+    if(sparks.length>=MAX_PARTICLES) return;
+    const launchX = (typeof x === 'number' && isFinite(x)) ? clamp(x, 40, window.innerWidth-40) : rand(40, window.innerWidth-40);
+    rockets.push(new Rocket(launchX, ROCKET_SPEED));
+  }
+
+  // Sequenza non simultanea (10 razzi)
+  function launchBurst(count=10, delay=160){
+    let fired = 0; const id = setInterval(()=>{
+      launch(rand(40, window.innerWidth-40));
+      if(++fired>=count) clearInterval(id);
+    }, delay);
+  }
+
+  // Eventi UI
+  setWordBtn.addEventListener('click', () => { buildWordField(wordInput.value); });
+  clearBtn.addEventListener('click', () => { sparks.length = 0; });
+  wordInput.addEventListener('keydown', (e) => { if(e.key === 'Enter'){ buildWordField(wordInput.value); } });
+  launchBtn.addEventListener('click', () => launchBurst(10, 160));
+  canvas.addEventListener('click', (e) => launch(e.clientX));
+  window.addEventListener('keydown', (e) => { if(e.code === 'Space'){ e.preventDefault(); launchBurst(10, 160); } });
+
+  // Loop principale — leggero motion blur + additive blending per bagliore
+  (function frame(){
+    requestAnimationFrame(frame);
+    ctx.fillStyle='rgba(0,0,0,0.24)'; ctx.fillRect(0,0,window.innerWidth,window.innerHeight);
+
+    for(let i=trails.length-1;i>=0;i--){ trails[i].draw(); if(trails[i].step()) trails.splice(i,1); }
+    for(let i=rockets.length-1;i>=0;i--){ rockets[i].draw(); if(rockets[i].step()) rockets.splice(i,1); }
+    for(let i=sparks.length-1;i>=0;i--){ sparks[i].draw(); if(sparks[i].step()) sparks.splice(i,1); }
+  })();
+
+  // API console
+  window.sky = {
+    setWord(w){ wordInput.value=w; buildWordField(w); return w; },
+    launch(x){ launch(x); return 'ok'; },
+    clear(){ sparks.length=0; return 'cleared'; },
+    info(){ return { word: currentWord, power: DEFAULT_POWER, magnetism: MAGNETISM, insideMult: INSIDE_MULT, blur: BLUR_RADIUS, particles: sparks.length, rockets: rockets.length }; }
+  };
+
+  // Sanity minimi
+  console.assert(document.getElementById('launch') === launchBtn, '[test] launchBtn ok');
+})();
+</script>
+</body>
+</html>
